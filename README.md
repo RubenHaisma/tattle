@@ -1,30 +1,32 @@
-# tattle
+<div align="center">
+
+<h1>tattle</h1>
 
 **Your coding agent talks to more servers than you think. tattle tells on it.**
 
+<a href="https://github.com/RubenHaisma/tattle/actions/workflows/test.yml"><img src="https://github.com/RubenHaisma/tattle/actions/workflows/test.yml/badge.svg" alt="tests"></a>
+<a href="https://github.com/RubenHaisma/tattle/stargazers"><img src="https://img.shields.io/github/stars/RubenHaisma/tattle?style=flat-square&color=ff6b6b&label=stars" alt="GitHub stars"></a>
+<img src="https://img.shields.io/badge/python-3.9%2B-3776ab?style=flat-square" alt="Python 3.9+">
+<img src="https://img.shields.io/badge/dependencies-0-28c840?style=flat-square" alt="No dependencies">
+<a href="#license"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT license"></a>
+
+<table>
+<tr>
+<td align="center" width="25%"><h3>6 hosts</h3>in one 72-second session<br><sub><a href="#a-real-session">Claude Code fixing one bug</a>, 45 requests</sub></td>
+<td align="center" width="25%"><h3>20%</h3>of the bytes sent were the conversation<br><sub>the other 80% was telemetry and logs</sub></td>
+<td align="center" width="25%"><h3>1 file</h3>Python standard library<br><sub>no account, no daemon, no keychain change</sub></td>
+<td align="center" width="25%"><h3>38 tests</h3>against a real HTTPS server<br><sub><a href="#tested">17 deliberate breakages</a>, all caught</sub></td>
+</tr>
+</table>
+
+**[Install](#install) · [A real session](#a-real-session) · [What it does](#what-it-does) · [What counts as a leak](#what-counts-as-a-leak) · [Commands](#commands) · [What it cannot see](#what-it-cannot-see)**
+
+<img src="docs/report.svg" alt="tattle report after a session: six hosts, bytes sent to each, an email address and a Stripe key flagged as leaks" width="820">
+
+</div>
+
 Put `tattle` in front of the command. When the agent exits you get a list of every host it talked to, how much it
 sent, and whether your email, your name, your home folder or one of your secrets went along.
-
-```
-$ tattle claude
-
-tattle  claude  12m41s  214 requests to 6 hosts  9.4 MB sent
-
-  HOST                                  REQ       SENT   RECEIVED
-  api.anthropic.com                     171     8.6 MB     1.9 MB  model provider
-  http-intake.logs.us5.datadoghq.com      9   512.3 kB     3.2 kB
-  telemetry.example-corp.com             22   301.0 kB    14.1 kB  ⚠ leak
-  registry.npmjs.org                      8     4.4 kB     5.2 kB
-  docs.python.org                         3      660 B    41.7 kB
-  pastebin.example                        1     2.1 kB      312 B  ⚠ leak
-
-  LEAKS
-  ⚠ an email address a***@example.org → telemetry.example-corp.com (body) ×22  SENT
-  ⚠ $STRIPE_SECRET_KEY sk_liv… → pastebin.example (body) ×1  SENT
-
-  TO THE MODEL PROVIDER AND HOSTS YOU TRUST (expected: your prompt names your folders)
-  · home folder /Users/ann → api.anthropic.com (body) ×171
-```
 
 Then decide what to do about it:
 
@@ -43,6 +45,25 @@ curl -fsSL https://raw.githubusercontent.com/RubenHaisma/tattle/main/tattle.py -
 ```
 
 No account, no daemon, no keychain change, nothing to configure.
+
+## A real session
+
+One measured run, not a benchmark: Claude Code 2.1.332 fixes a one-line bug, runs Python to check it and fetches one
+docs page. 72 seconds, 45 requests, 1.7 MB sent, on a machine whose organization has usage monitoring switched on.
+
+| Where it went | What it is | Requests | Sent | Share |
+|---|---|---:|---:|---:|
+| `api.anthropic.com/api/event_logging` | the agent's own usage analytics | 4 | 971 kB | 56% |
+| `api.anthropic.com/v1/messages` | the conversation with the model | 7 | 342 kB | 20% |
+| `http-intake.logs.us5.datadoghq.com` | diagnostic logs, hosted at Datadog | 4 | 219 kB | 13% |
+| the organization's OpenTelemetry endpoint | opt-in usage monitoring, with the account email in every record | 11 | 176 kB | 10% |
+| `api.anthropic.com` (other) | startup lookups: settings, plugins, model list | 12 | 7 kB | <1% |
+| `registry.npmjs.org` | version checks for installed MCP servers | 4 | 2 kB | <1% |
+| `mcp-proxy.anthropic.com` | a connected MCP server | 2 | 2 kB | <1% |
+| `docs.python.org` | the page the agent was asked to fetch | 1 | 248 B | <1% |
+
+The scanner found no personal identifier and no secret in the Datadog bodies. It is one short session; yours will
+look different, which is the reason to run it.
 
 ## What it does
 

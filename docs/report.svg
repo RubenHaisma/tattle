@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 454" width="880" role="img" aria-label="tattle report: hosts an agent talked to, bytes sent, and two leaks">
+<rect width="880" height="454" rx="12" fill="#0d1117" stroke="#30363d"/>
+<circle cx="24" cy="22" r="6" fill="#ff5f57"/><circle cx="44" cy="22" r="6" fill="#febc2e"/><circle cx="64" cy="22" r="6" fill="#28c840"/>
+<g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" xml:space="preserve">
+<text x="26" y="58"><tspan fill="#7d8590">$ </tspan><tspan fill="#ffffff" font-weight="700">tattle claude</tspan></text>
+<text x="26" y="100"><tspan fill="#ffffff" font-weight="700">tattle</tspan><tspan fill="#d6dde6">  claude  12m41s  214 requests to 6 hosts  9.4 MB sent</tspan></text>
+<text x="26" y="142"><tspan fill="#7d8590">  HOST                                  REQ       SENT   RECEIVED</tspan></text>
+<text x="26" y="163"><tspan fill="#d6dde6">  api.anthropic.com                     171     8.6 MB     1.9 MB  </tspan><tspan fill="#7d8590">model provider</tspan></text>
+<text x="26" y="184"><tspan fill="#d6dde6">  http-intake.logs.us5.datadoghq.com      9   512.3 kB     3.2 kB</tspan></text>
+<text x="26" y="205"><tspan fill="#d6dde6">  telemetry.example-corp.com             22   301.0 kB    14.1 kB  </tspan><tspan fill="#ff6b6b">⚠ leak</tspan></text>
+<text x="26" y="226"><tspan fill="#d6dde6">  registry.npmjs.org                      8     4.4 kB     5.2 kB</tspan></text>
+<text x="26" y="247"><tspan fill="#d6dde6">  docs.python.org                         3      660 B    41.7 kB</tspan></text>
+<text x="26" y="268"><tspan fill="#d6dde6">  pastebin.example                        1     2.1 kB      312 B  </tspan><tspan fill="#ff6b6b">⚠ leak</tspan></text>
+<text x="26" y="310"><tspan fill="#ffffff" font-weight="700">  LEAKS</tspan></text>
+<text x="26" y="331"><tspan fill="#ff6b6b">  ⚠ an email address a***@example.org → telemetry.example-corp.com (body) ×22  SENT</tspan></text>
+<text x="26" y="352"><tspan fill="#ff6b6b">  ⚠ $STRIPE_SECRET_KEY sk_liv… → pastebin.example (body) ×1  SENT</tspan></text>
+<text x="26" y="394"><tspan fill="#7d8590">  TO THE MODEL PROVIDER AND HOSTS YOU TRUST</tspan></text>
+<text x="26" y="415"><tspan fill="#7d8590">  · home folder /Users/ann → api.anthropic.com (body) ×171</tspan></text>
+</g>
+</svg>
