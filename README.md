@@ -15,7 +15,7 @@
 <td align="center" width="25%"><h3>6 hosts</h3>in one 72-second session<br><sub><a href="#a-real-session">Claude Code fixing one bug</a>, 45 requests</sub></td>
 <td align="center" width="25%"><h3>20%</h3>of the bytes sent were the conversation<br><sub>the other 80% was telemetry and logs</sub></td>
 <td align="center" width="25%"><h3>1 file</h3>Python standard library<br><sub>no account, no daemon, no keychain change</sub></td>
-<td align="center" width="25%"><h3>38 tests</h3>against a real HTTPS server<br><sub><a href="#tested">17 deliberate breakages</a>, all caught</sub></td>
+<td align="center" width="25%"><h3>48 tests</h3>against a real HTTPS server<br><sub><a href="#tested">17 deliberate breakages</a>, all caught</sub></td>
 </tr>
 </table>
 
@@ -27,6 +27,31 @@
 
 Put `tattle` in front of the command. When the agent exits you get a list of every host it talked to, how much it
 sent, and whether your email, your name, your home folder or one of your secrets went along.
+
+The report also says what the bytes were for, and `--keep` lets you read the prompt itself:
+
+```
+  WHAT WAS SENT
+  conversation with the model   124.6 kB   11%  ███
+  telemetry and logs            985.5 kB   88%  █████████████████████
+  everything else                11.0 kB    1%
+
+$ tattle --keep claude
+$ tattle show prompt
+
+POST https://api.anthropic.com/v1/messages?beta=true
+
+model: claude-haiku-5-5
+
+── system prompt (14.2 kB)
+You are Claude Code, Anthropic's official CLI for Claude. ...
+
+── 23 tools (61.0 kB of definitions)
+Read, Edit, Bash, ...
+
+── user (212 B)
+There is a bug in calc.py. Fix it and run python3 to check add(2,3)==5.
+```
 
 Then decide what to do about it:
 
@@ -94,15 +119,31 @@ Python 3.14 or the `zstandard` package).
 tattle <command>              run it, report at exit
 tattle watch                  live view of the running session, for a second terminal
 tattle report                 the last session again
+tattle report --paths         the same, per endpoint instead of per host
+tattle show                   what the last --keep session kept
+tattle show prompt            the largest request to the model, as a person would read it
+tattle show 12                request 12 (--raw for the headers and the body as sent, --full for no shortening)
 tattle mark "Ann Example"     one more thing to look for
 tattle proxy                  only the proxy; prints the environment for it
 ```
 
-Options: `--redact`, `--block`, `--allow hosts`, `--deny hosts`, `--trust hosts`, `--passthrough hosts`,
+Options: `--keep`, `--redact`, `--block`, `--allow hosts`, `--deny hosts`, `--trust hosts`, `--passthrough hosts`,
 `--model-host hosts`, `--port n`, `--quiet`.
 
 The session log is in `~/.tattle/sessions/`. It never contains the values it found, only a masked form
 (`a***@example.org`, `sk_liv…`).
+
+`--keep` is the exception, on purpose: it stores what each request carried in a folder next to the log, readable
+only by you, so that `tattle show` can print it. That is real content, your prompts included. Credentials in
+`Authorization`-style headers are left out. Delete the folder when you are done with it.
+
+### Conversation, telemetry, the rest
+
+The split in the report is a judgement from the address, not from the content. A request counts as conversation
+when its path is a model endpoint (`/v1/messages`, `/chat/completions`, `/responses`, `:generateContent` and
+similar), as telemetry when it goes to a known telemetry service or to a path like `/v1/logs`, `/v1/metrics` or
+`event_logging`, and as "everything else" otherwise. `tattle report --paths` lists every endpoint with its label,
+so you can check the judgement yourself.
 
 ## What it cannot see
 
@@ -118,8 +159,8 @@ Stated plainly, because a tool like this is only useful if you know where it is 
 
 ## Tested
 
-38 tests run tattle against a real local HTTPS server (streaming, chunked uploads, WebSocket upgrade, redaction,
-blocking, allow lists). The suite was mutation-checked: 17 deliberate breakages of the proxy, all caught.
+48 tests run tattle against a real local HTTPS server (streaming, chunked uploads, WebSocket upgrade, redaction,
+blocking, allow lists, keeping and showing requests). The proxy was mutation-checked: 17 deliberate breakages, all caught.
 
 ```
 python3 -m unittest discover -s tests

@@ -7,8 +7,12 @@
     tattle --allow github.com,npmjs.org claude    only these hosts (plus the model provider) are reachable
     tattle --trust logs.mycompany.com claude      a host of your own: personal details sent there are not leaks
     tattle --passthrough host claude              do not open this host's TLS (for clients that pin certificates)
+    tattle --keep claude          also keep what each request carried, on this machine, for `tattle show`
     tattle watch                  live view of the running session (use a second terminal)
     tattle report                 report of the last session
+    tattle report --paths         the same, per endpoint instead of per host
+    tattle show                   list what the last --keep session kept
+    tattle show prompt            the largest request to the model, readable (or a number from the list; --raw, --full)
     tattle mark you@example.com   add something personal to look for
     tattle proxy                  only run the proxy and print the environment to use it
 
@@ -42,7 +46,7 @@ import zlib
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 HOME = Path(os.environ.get("TATTLE_HOME", "~/.tattle")).expanduser()
 
 MAX_HEAD = 256 * 1024  # request or response head
@@ -77,6 +81,26 @@ SECRET_PATTERNS = [
 SECRET_RE = re.compile(b"|".join(b"(?P<p%d>%s)" % (i, pattern) for i, (_, pattern) in enumerate(SECRET_PATTERNS)))
 EMAIL_RE = re.compile(rb"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63})+")
 REDACTED = b"[redacted]"
+
+# What a request was for, judged by where it went. A guess from the address, good enough to split a session into
+# "the conversation" and "the rest"; `tattle report --paths` shows every endpoint so the guess can be checked.
+CONVERSATION_PATH = re.compile(
+    r"(?:/(?:messages|chat/completions|completions|responses|complete)|/api/(?:chat|generate))$|:(?:stream)?generatecontent$", re.I)
+TELEMETRY_HOSTS = [
+    "datadoghq.com", "datadoghq.eu", "sentry.io", "statsig.com", "statsigapi.net", "segment.io", "segment.com",
+    "posthog.com", "amplitude.com", "mixpanel.com", "honeycomb.io", "growthbook.io", "newrelic.com", "nr-data.net",
+    "google-analytics.com", "app-measurement.com", "bugsnag.com", "rollbar.com", "logrocket.io",
+]
+TELEMETRY_PATH = re.compile(r"/v1/(?:logs|metrics|traces)$|event_logging|telemetry|analytics|/otlp|/rgstr$|/envelope/?$", re.I)
+KINDS = [("conversation", "conversation with the model"), ("telemetry", "telemetry and logs"), ("other", "everything else")]
+
+
+def kind_of(host: str, path: str) -> str:
+    if CONVERSATION_PATH.search(path):
+        return "conversation"
+    if host_matches(host, TELEMETRY_HOSTS) or TELEMETRY_PATH.search(path):
+        return "telemetry"
+    return "other"
 
 
 # ── Small helpers ─────────────────────────────────────────────────────────────
@@ -412,6 +436,28 @@ class Log:
                 self.echo(entry)
 
 
+class Keep:
+    """--keep: what each request carried, as it was sent, in a folder only the owner can read. Unlike the log this
+    holds real content, which is the point: it is how you read your own prompt. Credentials in auth headers are
+    left out."""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._next = 0
+
+    def store(self, method: str, scheme: str, host: str, target: str, headers: list[tuple[str, str]], body: bytes) -> int:
+        with self._lock:
+            self._next += 1
+            number = self._next
+        head = ["%s %s://%s%s" % (method, scheme, host, target)]
+        head += ["%s: %s" % (name, "[credential, not kept]" if name.lower() in AUTH_HEADERS else value) for name, value in headers]
+        with os.fdopen(os.open(str(self.folder / str(number)), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as handle:
+            handle.write("\n".join(head).encode("utf-8", "replace") + b"\n\n" + body)
+        return number
+
+
 # ── The proxy ─────────────────────────────────────────────────────────────────
 
 
@@ -508,8 +554,8 @@ class Policy:
 
 
 class Proxy:
-    def __init__(self, authority: Authority, scanner: Scanner, policy: Policy, log: Log) -> None:
-        self.authority, self.scanner, self.policy, self.log = authority, scanner, policy, log
+    def __init__(self, authority: Authority, scanner: Scanner, policy: Policy, log: Log, keep: Keep | None = None) -> None:
+        self.authority, self.scanner, self.policy, self.log, self.keep = authority, scanner, policy, log, keep
         self.upstream_tls = upstream_context()
         self.server: socketserver.ThreadingTCPServer | None = None
 
@@ -568,6 +614,7 @@ class Proxy:
                                     "the client did not accept tattle's certificate (%s). If it pins certificates, "
                                     "let it through unread with --passthrough %s" % (getattr(error, "reason", None) or error, host)})
                     return
+                sock = tls  # the wrapped socket owns the connection now; it is the one to close
                 tls.settimeout(IDLE_TIMEOUT)
                 self.http(Conn(tls), "https", host, port)
             elif first_byte[:1].isalpha() and not host_matches(host, self.policy.passthrough):
@@ -766,6 +813,9 @@ class Proxy:
             user_agent = header(headers, "user-agent")
         if user_agent:
             entry["ua"] = self.scanner.mask_text(user_agent)[:200]
+        if self.keep:  # after redaction: what is kept is what was sent
+            opened = decode_body(body, header(headers, "content-encoding"))
+            entry["kept"] = self.keep.store(method, scheme, host, target, headers, body if opened is None else opened)
 
         # Send it on.
         out_headers = [(k, v) for k, v in headers if k.lower() not in HOP_HEADERS]
@@ -907,7 +957,30 @@ def format_line(entry: dict, colors: Colors) -> str:
     return line.rstrip()
 
 
-def report(entries: list[dict], colors: Colors, model_hosts: list[str]) -> str:
+def endpoint(path: str) -> str:
+    """A path with the parts that differ per call (ids) replaced, so calls to one endpoint add up."""
+    path = re.sub(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F-]{20,}", "<id>", path)
+    return re.sub(r"(?<=/)(?=[^/]*\d)[A-Za-z0-9_.~-]{16,}(?=/|$)", "<id>", path)
+
+
+def endpoints(requests: list[dict], colors: Colors) -> list[str]:
+    rows: dict[tuple, list[int]] = {}
+    for e in requests:
+        row = rows.setdefault((e["host"], endpoint(e.get("path", "")), e.get("method", "")), [0, 0, 0])
+        row[0] += 1
+        row[1] += e.get("out", 0)
+        row[2] += e.get("in", 0)
+    names = {key: (key[0] + key[1])[:72] for key in rows}
+    width = max([len(name) for name in names.values()] + [8])
+    lines = ["  %s%-7s %-*s  %5s  %9s  %9s%s" % (colors.dim, "", width, "ENDPOINT", "REQ", "SENT", "RECEIVED", colors.off)]
+    for key, (count, sent, received) in sorted(rows.items(), key=lambda item: -item[1][1]):
+        kind = kind_of(key[0], key[1])
+        lines.append("  %-7s %-*s  %5d  %9s  %9s  %s%s%s" % (
+            key[2], width, names[key], count, human(sent), human(received), colors.dim, "" if kind == "other" else kind, colors.off))
+    return lines
+
+
+def report(entries: list[dict], colors: Colors, model_hosts: list[str], paths: bool = False) -> str:
     start = next((e for e in entries if e.get("type") == "start"), {})
     requests = [e for e in entries if e.get("type") == "request"]
     notes = [e for e in entries if e.get("type") == "note"]
@@ -951,6 +1024,16 @@ def report(entries: list[dict], colors: Colors, model_hosts: list[str]) -> str:
             remark.append(colors.dim + "%d not read" % row["unread"] + colors.off)
         lines.append("  %-*s  %5d  %9s  %9s  %s" % (width, host, row["n"], human(row["out"]), human(row["in"]), "  ".join(remark)))
     lines.append("")
+    if paths:
+        lines += endpoints(requests, colors) + [""]
+    sent = {key: sum(e.get("out", 0) for e in requests if kind_of(e["host"], e.get("path", "")) == key) for key, _ in KINDS}
+    total = sum(sent.values())
+    if total:
+        lines.append("  %sWHAT WAS SENT%s" % (colors.bold, colors.off))
+        for key, label in KINDS:
+            share = sent[key] / total
+            lines.append("  %-27s  %9s  %3d%%  %s" % (label, human(sent[key]), round(share * 100), "█" * round(share * 24)))
+        lines.append("")
     if leaks:
         lines.append("  %sLEAKS%s" % (colors.bold, colors.off))
         outcome = {"blocked": "blocked", "redacted": "removed before sending", "sent": "SENT"}
@@ -974,6 +1057,107 @@ def report(entries: list[dict], colors: Colors, model_hosts: list[str]) -> str:
 def latest_session(home: Path) -> Path | None:
     sessions = sorted((home / "sessions").glob("*.jsonl"))
     return sessions[-1] if sessions else None
+
+
+# ── Reading a kept request ────────────────────────────────────────────────────
+
+
+def part_text(content) -> str:
+    """The readable text of a message in any of the common shapes (Anthropic, OpenAI, Gemini)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        content = content.get("parts") or content.get("content") or [content]
+    if not isinstance(content, list):
+        return ""
+    out = []
+    for part in content:
+        if isinstance(part, str):
+            out.append(part)
+        elif isinstance(part, dict):
+            kind = part.get("type") or ""
+            if isinstance(part.get("text"), str):
+                out.append(part["text"])
+            elif kind in ("tool_use", "function_call") or "functionCall" in part:
+                out.append("[tool call: %s]" % (part.get("name") or (part.get("functionCall") or {}).get("name") or ""))
+            elif kind in ("tool_result", "function_call_output") or "functionResponse" in part:
+                result = part.get("content", part.get("output", part.get("functionResponse", "")))
+                out.append("[tool result, %s]" % human(len(json.dumps(result, ensure_ascii=False).encode())))
+            else:
+                out.append("[%s]" % (kind or "part"))
+    return "\n".join(out)
+
+
+def render_prompt(data: dict, limit: int) -> str:
+    """A request to a model as a person would read it: the system prompt, the tools on offer, each message."""
+
+    def clip(text: str) -> str:
+        if not limit or len(text) <= limit:
+            return text
+        return text[:limit] + "\n… %s more (--full shows everything)" % human(len(text[limit:].encode()))
+
+    lines = []
+    if data.get("model"):
+        lines.append("model: %s" % data["model"])
+    system = data.get("system") or data.get("instructions") or data.get("systemInstruction") or data.get("system_instruction")
+    if system:
+        text = part_text(system)
+        lines += ["", "── system prompt (%s)" % human(len(text.encode())), clip(text)]
+    tools = data.get("tools")
+    if isinstance(tools, list) and tools:
+        names = [str(t.get("name") or (t.get("function") or {}).get("name") or t.get("type") or "?") for t in tools if isinstance(t, dict)]
+        lines += ["", "── %d tools (%s of definitions)" % (len(names), human(len(json.dumps(tools).encode()))), ", ".join(names)]
+    messages = data.get("messages") or data.get("input") or data.get("contents") or []
+    if isinstance(messages, str):
+        messages = [{"role": "user", "content": messages}]
+    for message in messages:
+        if isinstance(message, dict):
+            text = part_text(message.get("content", message.get("parts", message)))
+            lines += ["", "── %s (%s)" % (message.get("role") or message.get("type") or "message", human(len(text.encode()))), clip(text)]
+    return "\n".join(lines)
+
+
+def show(home: Path, args: list[str]) -> int:
+    raw, full = "--raw" in args, "--full" in args
+    wanted = next((arg for arg in args if not arg.startswith("--")), None)
+    session = latest_session(home)
+    folder = session.with_suffix("") if session else None
+    kept = [e for e in read_session(session) if e.get("kept")] if session else []
+    if not kept or not folder.is_dir():
+        print("tattle: the last session kept nothing. Run it with --keep: tattle --keep <command>", file=sys.stderr)
+        return 1
+    if wanted is None:
+        for e in kept:
+            kind = kind_of(e["host"], e.get("path", ""))
+            print("%5d  %-7s %-64s  %9s  %s" % (e["kept"], e.get("method", ""), (e["host"] + e.get("path", ""))[:64],
+                                               human(e.get("out", 0)), "" if kind == "other" else kind))
+        print("\ntattle show <number>   or   tattle show prompt")
+        return 0
+    if wanted == "prompt":
+        # The largest one: agents also send small follow-ups, and the big request is the one that holds the conversation.
+        chosen = max((e for e in kept if kind_of(e["host"], e.get("path", "")) == "conversation"), key=lambda e: e.get("out", 0), default=None)
+    else:
+        chosen = next((e for e in kept if str(e["kept"]) == wanted), None)
+    path = folder / str(chosen["kept"]) if chosen else None
+    if not path or not path.is_file():
+        print("tattle: nothing kept under %r. `tattle show` lists what there is." % wanted, file=sys.stderr)
+        return 1
+    head, _, body = path.read_bytes().partition(b"\n\n")
+    head_text = head.decode("utf-8", "replace")
+    print(head_text if raw else head_text.split("\n", 1)[0])  # the headers too with --raw
+    print()
+    text = body.decode("utf-8", "replace")
+    if not raw:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and any(key in data for key in ("messages", "contents", "input")):
+            text = render_prompt(data, 0 if full else 2000)
+        elif data is not None:
+            text = json.dumps(data, indent=2, ensure_ascii=False)
+    print(text)
+    return 0
 
 
 # ── Command line ──────────────────────────────────────────────────────────────
@@ -1004,7 +1188,7 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     policy = Policy()
     model_hosts = list(MODEL_HOSTS) + split_list(os.environ.get("TATTLE_MODEL_HOSTS", ""))
-    port, quiet = 0, False
+    port, quiet, keep = 0, False, False
     while args and args[0].startswith("-"):
         flag = args.pop(0)
         if flag in ("-h", "--help"):
@@ -1019,6 +1203,8 @@ def main(argv: list[str] | None = None) -> int:
             policy.mode = "block"
         elif flag == "--quiet":
             quiet = True
+        elif flag == "--keep":
+            keep = True
         elif flag in ("--allow", "--deny", "--passthrough", "--model-host", "--trust", "--port") and args:
             value = args.pop(0)
             if flag == "--port":
@@ -1039,12 +1225,15 @@ def main(argv: list[str] | None = None) -> int:
     command = args[0]
     out = Colors(sys.stdout)
     if command == "report":
-        path = Path(args[1]) if len(args) > 1 else latest_session(HOME)
+        named = [arg for arg in args[1:] if arg != "--paths"]
+        path = Path(named[0]) if named else latest_session(HOME)
         if not path or not path.exists():
             print("tattle: no session yet. Run: tattle <command>", file=sys.stderr)
             return 1
-        print(report(read_session(path), out, model_hosts))
+        print(report(read_session(path), out, model_hosts, paths="--paths" in args))
         return 0
+    if command == "show":
+        return show(HOME, args[1:])
     if command == "watch":
         return watch(out)
     if command == "mark":
@@ -1065,7 +1254,7 @@ def main(argv: list[str] | None = None) -> int:
     echo = (lambda entry: print(format_line(entry, err), file=sys.stderr)) if only_proxy else None
     log = Log(session, echo)
     scanner = Scanner(dict(os.environ), load_marks(HOME), model_hosts)
-    proxy = Proxy(authority, scanner, policy, log)
+    proxy = Proxy(authority, scanner, policy, log, Keep(session.with_suffix("")) if keep else None)
     port = proxy.start(port)
     env = child_env(port, authority)
     log.write({"type": "start", "cmd": [scanner.mask_text(arg) for arg in args], "mode": policy.mode, "port": port, "version": VERSION})
@@ -1098,7 +1287,10 @@ def main(argv: list[str] | None = None) -> int:
     proxy.stop()
     if not quiet:
         print(report(read_session(session), err, model_hosts), file=sys.stderr)
-        print("  %sfull log: %s%s\n" % (err.dim, session, err.off), file=sys.stderr)
+        print("  %sfull log: %s%s" % (err.dim, session, err.off), file=sys.stderr)
+        if keep:
+            print("  %swhat was sent is kept on this machine: tattle show prompt%s" % (err.dim, err.off), file=sys.stderr)
+        print("", file=sys.stderr)
     return code
 
 

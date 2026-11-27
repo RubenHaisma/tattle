@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import http.client
+import io
 import json
 import os
 import shutil
@@ -151,13 +153,13 @@ class Base(unittest.TestCase):
         for proxy in self.proxies:
             proxy.stop()
 
-    def proxy(self, mode="watch", model_hosts=("model.test",), marks=((EMAIL, "your email"),), **policy) -> int:
+    def proxy(self, mode="watch", model_hosts=("model.test",), marks=((EMAIL, "your email"),), keep=None, **policy) -> int:
         self.log_path = self.tmp / ("session-%s.jsonl" % self.id().split(".")[-1])
         if self.log_path.exists():
             self.log_path.unlink()
         log = tattle.Log(self.log_path, self.entries.append)
         scanner = tattle.Scanner(dict(ENV), list(marks), list(model_hosts))
-        proxy = tattle.Proxy(self.authority, scanner, tattle.Policy(mode, **policy), log)
+        proxy = tattle.Proxy(self.authority, scanner, tattle.Policy(mode, **policy), log, keep)
         self.proxies.append(proxy)
         return proxy.start()
 
@@ -469,6 +471,167 @@ class Stopping(Base):
         conn.close()
         entry = self.requests()[0]
         self.assertEqual((entry["action"], entry["findings"]), ("tunnel", []))
+
+
+class Reading(Base):
+    """What a session was for, and reading back what was sent."""
+
+    def setUp(self):
+        super().setUp()
+        self.old_home = tattle.HOME
+        tattle.HOME = self.tmp / ("home-" + self.id().split(".")[-1])
+        self.quiet = tattle.Colors(open(os.devnull, "w"))
+
+    def tearDown(self):
+        tattle.HOME = self.old_home
+        super().tearDown()
+
+    def kept_session(self, mode="watch"):
+        """A proxy that logs and keeps where `tattle show` looks."""
+        self.session = tattle.HOME / "sessions" / "20260101-000000-1.jsonl"
+        keep = tattle.Keep(self.session.with_suffix(""))
+        port = self.proxy(mode=mode, keep=keep)
+        self.proxies[-1].log = tattle.Log(self.session, self.entries.append)
+        return port
+
+    def shown(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            code = tattle.show(tattle.HOME, list(args))
+        return code, out.getvalue()
+
+    def test_requests_are_sorted_into_conversation_telemetry_and_the_rest(self):
+        cases = {
+            ("api.anthropic.com", "/v1/messages"): "conversation",
+            ("api.anthropic.com", "/v1/messages/count_tokens"): "other",
+            ("api.openai.com", "/v1/chat/completions"): "conversation",
+            ("api.openai.com", "/v1/responses"): "conversation",
+            ("generativelanguage.googleapis.com", "/v1beta/models/gemini-pro:streamGenerateContent"): "conversation",
+            ("api.anthropic.com", "/api/event_logging/v2/batch"): "telemetry",
+            ("http-intake.logs.us5.datadoghq.com", "/api/v2/logs"): "telemetry",
+            ("otel.example.com", "/v1/claude-usage/v1/logs"): "telemetry",
+            ("registry.npmjs.org", "/left-pad"): "other",
+            ("docs.python.org", "/3/library/operator.html"): "other",
+        }
+        for (host, path), kind in cases.items():
+            self.assertEqual(tattle.kind_of(host, path), kind, host + path)
+
+    def test_report_says_what_share_was_the_conversation(self):
+        entries = [{"type": "start", "cmd": ["agent"], "t": 0},
+                   {"type": "request", "host": "api.anthropic.com", "path": "/v1/messages", "out": 200, "in": 1, "findings": [], "t": 1},
+                   {"type": "request", "host": "api.anthropic.com", "path": "/api/event_logging/v2/batch", "out": 700, "in": 1, "findings": [], "t": 2},
+                   {"type": "request", "host": "example.com", "path": "/", "out": 100, "in": 1, "findings": [], "t": 3}]
+        text = tattle.report(entries, self.quiet, ["anthropic.com"])
+        self.assertRegex(text, r"conversation with the model\s+200 B\s+20%")
+        self.assertRegex(text, r"telemetry and logs\s+700 B\s+70%")
+        self.assertRegex(text, r"everything else\s+100 B\s+10%")
+        self.assertNotIn("ENDPOINT", text)
+
+    def test_report_per_endpoint_adds_up_calls_that_differ_only_by_an_id(self):
+        org = "/api/organizations/0f1e2d3c-4b5a-6978-8695-a4b3c2d1e0f9/settings"
+        entries = [{"type": "request", "method": "GET", "host": "h.test", "path": org, "out": 10, "in": 1, "findings": [], "t": 1},
+                   {"type": "request", "method": "GET", "host": "h.test", "path": org.replace("0f1e", "aaaa"), "out": 10, "in": 1, "findings": [], "t": 2},
+                   {"type": "request", "method": "POST", "host": "h.test", "path": "/v1/mcp/mcpsrv_01AbCdEfGhIjKlMnOp", "out": 5, "in": 1, "findings": [], "t": 3},
+                   {"type": "request", "method": "GET", "host": "h.test", "path": "/api/claude_code_penguin_mode", "out": 1, "in": 1, "findings": [], "t": 4}]
+        text = tattle.report(entries, self.quiet, [], paths=True)
+        self.assertRegex(text, r"GET\s+h\.test/api/organizations/<id>/settings\s+2\s+20 B")
+        self.assertIn("h.test/v1/mcp/<id>", text)
+        self.assertIn("h.test/api/claude_code_penguin_mode", text)  # a long name is not an id
+
+    def test_keep_stores_what_was_sent_without_the_credential(self):
+        port = self.kept_session()
+        body = gzip.compress(b'{"hello": "world"}')
+        self.call(port, "POST", "/v1/thing?x=1", body, {"Content-Encoding": "gzip", "Authorization": "Bearer abcdefghijklmnop", "X-Extra": "yes"})
+        entry = self.requests()[0]
+        self.assertEqual(entry["kept"], 1)
+        path = self.session.with_suffix("") / "1"
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(path.parent).st_mode & 0o777, 0o700)
+        stored = path.read_text()
+        self.assertTrue(stored.startswith("POST https://localhost/v1/thing?x=1\n"))
+        self.assertIn("X-Extra: yes", stored)
+        self.assertIn("Authorization: [credential, not kept]", stored)
+        self.assertNotIn("abcdefghijklmnop", stored)
+        self.assertTrue(stored.endswith('\n\n{"hello": "world"}'))  # opened, not the gzip bytes
+
+    def test_keep_holds_the_redacted_request_when_redacting(self):
+        port = self.kept_session(mode="redact")
+        self.call(port, "POST", "/collect", ("user=%s" % EMAIL).encode())
+        self.requests()
+        stored = (self.session.with_suffix("") / "1").read_text()
+        self.assertIn("user=[redacted]", stored)
+        self.assertNotIn(EMAIL, stored)
+
+    def test_nothing_is_kept_without_keep(self):
+        self.call(self.proxy(), "POST", "/v1/messages", b"{}")
+        self.assertNotIn("kept", self.requests()[0])
+        self.assertEqual(self.shown()[0], 1)
+
+    def test_show_lists_and_prints_a_request(self):
+        port = self.kept_session()
+        self.call(port, "POST", "/collect", b'{"a":1}')
+        self.call(port, "POST", "/plain", b"not json")
+        self.requests(2)
+        code, text = self.shown()
+        self.assertEqual(code, 0)
+        self.assertRegex(text, r"1\s+POST\s+localhost/collect")
+        self.assertRegex(text, r"2\s+POST\s+localhost/plain")
+        self.assertIn('{\n  "a": 1\n}', self.shown("1")[1])
+        self.assertNotIn("Host:", self.shown("1")[1])
+        raw = self.shown("1", "--raw")[1]
+        self.assertIn('{"a":1}', raw)
+        self.assertIn("Host: localhost", raw)
+        self.assertIn("not json", self.shown("2")[1])
+        self.assertEqual(self.shown("9")[0], 1)
+
+    def test_show_prompt_makes_the_largest_model_request_readable(self):
+        port = self.kept_session()
+        long_text = "word " * 1000
+        first = {"model": "m-1", "messages": [{"role": "user", "content": "the first question"}]}
+        prompt = {"model": "m-2", "system": [{"type": "text", "text": "You are a careful agent."}],
+                  "tools": [{"name": "Read"}, {"type": "function", "function": {"name": "Edit"}}],
+                  "messages": [{"role": "user", "content": "fix calc.py"},
+                               {"role": "assistant", "content": [{"type": "text", "text": "Reading it."},
+                                                                 {"type": "tool_use", "name": "Read", "input": {"p": 1}}]},
+                               {"role": "user", "content": [{"type": "tool_result", "content": "def add"}, {"type": "text", "text": long_text}]}]}
+        self.call(port, "POST", "/v1/messages", json.dumps(first).encode())
+        self.call(port, "POST", "/v1/messages", json.dumps(prompt).encode())
+        self.call(port, "POST", "/v1/messages", json.dumps({"model": "m-3", "messages": [{"role": "user", "content": "a small follow-up"}]}).encode())
+        self.call(port, "POST", "/api/event_logging/v2/batch", b'{"events": []}')
+        self.requests(4)
+        code, text = self.shown("prompt")
+        self.assertEqual(code, 0)
+        self.assertIn("POST https://localhost/v1/messages", text)
+        self.assertIn("model: m-2", text)
+        self.assertNotIn("the first question", text)
+        self.assertIn("── system prompt (24 B)\nYou are a careful agent.", text)
+        self.assertRegex(text, r"── 2 tools \(.*\)\nRead, Edit")
+        self.assertIn("── user (11 B)\nfix calc.py", text)
+        self.assertIn("Reading it.\n[tool call: Read]", text)
+        self.assertIn("[tool result, 9 B]", text)
+        self.assertIn("more (--full shows everything)", text)
+        self.assertLess(len(text), 4000)
+        self.assertIn(long_text, self.shown("prompt", "--full")[1])
+
+    def test_other_providers_prompts_are_readable_too(self):
+        openai = {"model": "g", "instructions": "Be brief.", "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi there"}]},
+                                                                       {"type": "function_call", "name": "shell"}]}
+        text = tattle.render_prompt(openai, 0)
+        self.assertIn("── system prompt (9 B)\nBe brief.", text)
+        self.assertIn("── user (8 B)\nhi there", text)
+        self.assertIn("[tool call: shell]", text)
+        gemini = {"systemInstruction": {"parts": [{"text": "Be kind."}]}, "contents": [{"role": "user", "parts": [{"text": "hello"}]}]}
+        text = tattle.render_prompt(gemini, 0)
+        self.assertIn("Be kind.", text)
+        self.assertIn("── user (5 B)\nhello", text)
+
+    @unittest.skipUnless(shutil.which("curl"), "curl not installed")
+    def test_keep_from_the_command_line(self):
+        url = "https://localhost:%d/v1/messages" % self.port
+        body = json.dumps({"model": "m", "messages": [{"role": "user", "content": "from the command line"}]})
+        code = tattle.main(["--quiet", "--keep", "curl", "-sS", "--noproxy", "", "-o", os.devnull, "-d", body, url])
+        self.assertEqual(code, 0)
+        self.assertIn("── user (21 B)\nfrom the command line", self.shown("prompt")[1])
 
 
 class CommandLine(Base):
